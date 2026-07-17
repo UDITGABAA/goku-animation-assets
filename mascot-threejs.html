@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Mascot Three.js Sequence Export</title>
+  <style>
+    body { margin: 0; overflow: hidden; background: #111; color: #fff; font-family: sans-serif;}
+    #mascot-parallax {
+      position: absolute;
+      left: 50%; top: 50%;
+      transform: translate(-50%, -50%);
+      width: 100vw; height: 100vh;
+      pointer-events: none;
+      z-index: 5;
+    }
+    .info {
+      position: absolute;
+      top: 20px; left: 20px;
+      z-index: 10;
+      background: rgba(0,0,0,0.7);
+      padding: 10px 20px;
+      border-radius: 8px;
+    }
+  </style>
+</head>
+<body>
+  
+  <div class="info">
+    <h2>Mascot Sequence Implementation</h2>
+    <p>Automatically crossfading between 3 videos: typing -> confused -> teleport</p>
+    <p>Using custom WebGL shader for chroma/luma-keying.</p>
+  </div>
+
+  <div class="mascot-container" id="mascot-parallax">
+    <div class="mascot-video-wrap" id="mascot-gl-wrap" style="width: 100%; height: 100%;">
+      <video id="mascot-vid-a" muted playsinline preload="auto" style="display:none"></video>
+      <video id="mascot-vid-b" muted playsinline preload="auto" style="display:none"></video>
+    </div>
+  </div>
+
+  <script type="module">
+    import * as THREE from 'https://unpkg.com/three@0.165.0/build/three.module.js';
+
+    const CROP_X    = 0.72;
+    const LUMA_KEY  = 0.04;
+    const LUMA_SOFT = 0.10;
+
+    const mount = document.getElementById('mascot-gl-wrap');
+    const vidA = document.getElementById('mascot-vid-a');
+    const vidB = document.getElementById('mascot-vid-b');
+
+    const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setClearColor(0x000000, 0);
+    renderer.domElement.style.cssText = 'position:absolute;inset:0;width:100%;height:100%;z-index:1;';
+    mount.appendChild(renderer.domElement);
+
+    const scene  = new THREE.Scene();
+    const camera = new THREE.OrthographicCamera(-8, 8, 5, -5, 0.1, 100);
+    camera.position.z = 3;
+
+    const vert = `
+      varying vec2 vUv;
+      void main() {
+        vUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `;
+
+    const frag = `
+      uniform sampler2D uMap;
+      uniform float uOpacity;
+      uniform vec2  uUvShift;
+
+      const float CROP  = ${CROP_X.toFixed(4)};
+      const float KEY   = ${LUMA_KEY.toFixed(4)};
+      const float SOFT  = ${LUMA_SOFT.toFixed(4)};
+
+      varying vec2 vUv;
+
+      void main() {
+        vec2 srcUv = vec2(vUv.x * CROP + uUvShift.x, vUv.y + uUvShift.y);
+        if (srcUv.x < 0.0 || srcUv.x > CROP || srcUv.y < 0.0 || srcUv.y > 1.0) {
+          gl_FragColor = vec4(0.0);
+          return;
+        }
+        vec4 s = texture2D(uMap, srcUv);
+        float luma = dot(s.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float alpha = smoothstep(KEY, KEY + SOFT, luma);
+        vec3 col = pow(s.rgb, vec3(0.97)) * 1.03;
+        float glowMask = smoothstep(0.70, 1.0, luma) * 0.50;
+        col += vec3(0.25, 0.60, 1.0) * glowMask * 0.22;
+        gl_FragColor = vec4(col, alpha * uOpacity);
+      }
+    `;
+
+    function makeLayer(video) {
+      const tex = new THREE.VideoTexture(video);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.minFilter  = THREE.LinearFilter;
+      tex.magFilter  = THREE.LinearFilter;
+      const mat = new THREE.ShaderMaterial({
+        transparent: true,
+        depthWrite:  false,
+        uniforms: {
+          uMap:     { value: tex },
+          uOpacity: { value: 0   },
+          uUvShift: { value: new THREE.Vector2(0, 0) },
+        },
+        vertexShader:   vert,
+        fragmentShader: frag,
+      });
+      const mesh = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), mat);
+      scene.add(mesh);
+      return { video, mat, mesh };
+    }
+
+    let layerA, layerB;
+    let preparing  = false;
+    let transStart = 0;
+    const CROSSFADE = 0.22;
+    const LOOP_IN   = 0.20;
+    let loopOut = 0;
+    let currentClip = 'videos/goku static typing.mp4';
+    let nextClipLoad = '';
+    
+    const CLIP_CFG = {
+      'videos/goku static typing.mp4': { dx: 0.00, dy: 0.00 },
+      'videos/goku confused.mp4':      { dx: 0.00, dy: 0.00 },
+      'videos/goku.mp4':               { dx: 0.00, dy: 0.00 },
+    };
+
+    function cfgOf(name) { return CLIP_CFG[name] || { dx: 0, dy: 0 }; }
+
+    function resize() {
+      const rect = mount.getBoundingClientRect();
+      if (rect.width === 0) return;
+      renderer.setSize(rect.width, rect.height);
+      const r = rect.width / rect.height;
+      const vh = 10;
+      camera.left   = -(vh * r) / 2;
+      camera.right  =  (vh * r) / 2;
+      camera.top    =  vh / 2;
+      camera.bottom = -vh / 2;
+      camera.updateProjectionMatrix();
+      placeLayers();
+    }
+
+    function placeLayers() {
+      if (!layerA) return;
+      const vid = vidA.videoWidth ? vidA : vidB;
+      const aspect = (vid.videoWidth && vid.videoHeight)
+        ? (vid.videoWidth * CROP_X) / vid.videoHeight
+        : (16 * CROP_X) / 9;
+      const h = 7.8 * 1.05;
+      const x = 0; // Centered for the export preview
+      [layerA, layerB].forEach(({ mesh }) => {
+        mesh.scale.set(h * aspect, h, 1);
+        mesh.position.set(x, -0.2, 0);
+      });
+    }
+
+    function seekTo(video, t) {
+      return new Promise(resolve => {
+        const done = () => { video.removeEventListener('seeked', done); resolve(); };
+        video.addEventListener('seeked', done);
+        video.currentTime = t;
+        setTimeout(resolve, 800);
+      });
+    }
+
+    async function cue(video, t) {
+      video.pause();
+      await seekTo(video, t);
+      await video.play().catch(() => {});
+    }
+
+    function finishCrossfade() {
+      currentClip = nextClipLoad;
+      layerA.video.pause();
+      layerA.mat.uniforms.uOpacity.value = 0;
+      [layerA, layerB] = [layerB, layerA];
+      layerA.mat.uniforms.uOpacity.value = 1;
+      layerB.mat.uniforms.uOpacity.value = 0;
+      const c = cfgOf(currentClip);
+      layerA.mat.uniforms.uUvShift.value.set(c.dx, c.dy);
+      preparing  = false;
+      transStart = 0;
+      loopOut = Math.max(LOOP_IN + 1.0, layerA.video.duration - 0.25);
+    }
+
+    async function loadInitialClip(filename) {
+      currentClip = filename;
+      const url = encodeURIComponent(filename); // Load directly from the current directory
+      [vidA, vidB].forEach(v => { v.pause(); v.src = url; v.load(); });
+      await Promise.all([vidA, vidB].map(v =>
+        new Promise(res => {
+          v.addEventListener('loadedmetadata', res, { once: true });
+          setTimeout(res, 4000);
+        })
+      ));
+      loopOut = Math.max(LOOP_IN + 1.0, vidA.duration - 0.25);
+      placeLayers();
+      layerA.mat.uniforms.uOpacity.value = 1;
+      layerB.mat.uniforms.uOpacity.value = 0;
+      const cc = cfgOf(filename);
+      layerA.mat.uniforms.uUvShift.value.set(cc.dx, cc.dy);
+      await cue(layerA.video, LOOP_IN);
+    }
+
+    function tick(now) {
+      requestAnimationFrame(tick);
+      
+      if (layerA && loopOut > 0) {
+        const ct = (layerA.video === vidA ? vidA.currentTime : vidB.currentTime);
+        let cA = cfgOf(currentClip);
+        let curDx = cA.dx;
+        let curDy = cA.dy;
+
+        if (currentClip === 'videos/goku.mp4' && ct >= 9.0 && ct <= 10.0) {
+          const t = (ct - 9.0) / 1.0; 
+          const envelope = Math.sin(Math.PI * t); 
+          const intensity = 0.012 * envelope; 
+          curDx += Math.sin(ct * 60) * intensity;
+          curDy += Math.cos(ct * 73) * Math.sin(ct * 40) * intensity; 
+        }
+
+        if (!preparing && ct >= loopOut - CROSSFADE) {
+          prepareCrossfade();
+        }
+        
+        if (preparing && transStart > 0) {
+          const p = Math.min((now - transStart) / (CROSSFADE * 1000), 1);
+          const ep = p * p * (3 - 2 * p);
+          layerA.mat.uniforms.uOpacity.value = 1.0;
+          layerB.mat.uniforms.uOpacity.value = ep;
+          layerA.mesh.renderOrder = 1;
+          layerB.mesh.renderOrder = 2;
+          
+          const cB = cfgOf(nextClipLoad);
+          const lx = curDx + (cB.dx - curDx) * ep;
+          const ly = curDy + (cB.dy - curDy) * ep;
+          layerA.mat.uniforms.uUvShift.value.set(lx, ly);
+          layerB.mat.uniforms.uUvShift.value.set(lx, ly);
+
+          if (p >= 1) finishCrossfade();
+        } else {
+          layerA.mat.uniforms.uUvShift.value.set(curDx, curDy);
+        }
+      }
+      renderer.render(scene, camera);
+    }
+
+    const CLIP_SEQUENCE = [
+      'videos/goku static typing.mp4',
+      'videos/goku confused.mp4',
+      'videos/goku.mp4',
+    ];
+    let seqIndex = 0;
+
+    async function prepareCrossfade() {
+      if (preparing) return;
+      preparing = true;
+
+      seqIndex = (seqIndex + 1) % CLIP_SEQUENCE.length;
+      nextClipLoad = CLIP_SEQUENCE[seqIndex];
+
+      const vWait = (layerA.video === vidA) ? vidB : vidA;
+      vWait.src = encodeURIComponent(nextClipLoad);
+      vWait.load();
+      await new Promise(res => {
+        vWait.addEventListener('loadedmetadata', res, { once: true });
+        setTimeout(res, 4000);
+      });
+
+      transStart = performance.now();
+      await vWait.play().catch(() => {});
+      loopOut = vWait.duration;
+    }
+
+    function initMascot() {
+      layerA = makeLayer(vidA);
+      layerB = makeLayer(vidB);
+      mount.style.transition = 'opacity 0.3s ease';
+      window.addEventListener('resize', resize);
+      resize();
+      
+      loadInitialClip(CLIP_SEQUENCE[0]).then(() => {
+        tick(0);
+      });
+    }
+
+    // Initialize immediately for the export preview
+    initMascot();
+
+  </script>
+</body>
+</html>

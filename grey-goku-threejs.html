@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grey Goku Three.js Export (Original Shading)</title>
+  <style>
+    html, body { margin: 0; height: 100%; overflow: hidden; background: #030303; }
+    canvas { display: block; width: 100%; height: 100%; }
+    .hint {
+      position: fixed; left: 16px; bottom: 14px; color: rgba(255,255,255,.78);
+      font: 14px/1.4 system-ui, sans-serif; pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <video id="src" src="videos/grey-goku-ultra-instinct.mp4" muted loop playsinline autoplay style="display:none"></video>
+  <div class="hint">Move cursor</div>
+  <script type="module">
+    import * as THREE from "https://unpkg.com/three@0.165.0/build/three.module.js";
+
+    const video = document.getElementById("src");
+    await video.play().catch(() => {});
+
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera(45, innerWidth / innerHeight, 0.1, 100);
+    camera.position.z = 3.2;
+
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setPixelRatio(Math.min(devicePixelRatio, 2.5));
+    renderer.setSize(innerWidth, innerHeight);
+    renderer.outputColorSpace = THREE.SRGBColorSpace;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    document.body.appendChild(renderer.domElement);
+
+    const texture = new THREE.VideoTexture(video);
+    texture.colorSpace = THREE.SRGBColorSpace;
+    texture.minFilter = THREE.LinearFilter;
+    texture.magFilter = THREE.LinearFilter;
+    texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+
+    scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    const keyLight = new THREE.PointLight(0xbfdcff, 16, 8);
+    keyLight.position.set(-1.8, 1.5, 2.2);
+    scene.add(keyLight);
+    const rimLight = new THREE.PointLight(0x8ed0ff, 12, 7);
+    rimLight.position.set(2.2, -0.8, 1.6);
+    scene.add(rimLight);
+
+    const bgGeometry = new THREE.PlaneGeometry(5.5, 3.1, 64, 36);
+    const bgMaterial = new THREE.ShaderMaterial({
+      uniforms: { map: { value: texture }, time: { value: 0 }, mouse: { value: new THREE.Vector2() } },
+      depthWrite: false,
+      vertexShader: `
+        varying vec2 vUv;
+        uniform vec2 mouse;
+        void main() {
+          vUv = uv + mouse * vec2(-0.025, 0.018);
+          vec3 p = position;
+          p.z += sin((p.x + p.y) * 3.0) * 0.03;
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D map;
+        void main() {
+          vec2 c = vUv - 0.5;
+          vec3 color = texture2D(map, vUv).rgb;
+          color = mix(color, texture2D(map, vUv + c * 0.025).rgb, 0.35);
+          color *= 0.42 + smoothstep(0.7, 0.1, length(c)) * 0.22;
+          gl_FragColor = vec4(color, 1.0);
+        }
+      `,
+    });
+    const bgMesh = new THREE.Mesh(bgGeometry, bgMaterial);
+    bgMesh.position.z = -0.95;
+    scene.add(bgMesh);
+
+    const geometry = new THREE.PlaneGeometry(3.25, 1.83, 96, 54);
+    const material = new THREE.ShaderMaterial({
+      uniforms: {
+        map: { value: texture },
+        time: { value: 0 },
+        mouse: { value: new THREE.Vector2() },
+        texel: { value: new THREE.Vector2(1 / 3840, 1 / 2160) },
+      },
+      vertexShader: `
+        varying vec2 vUv;
+        uniform float time;
+        uniform vec2 mouse;
+        void main() {
+          vUv = uv;
+          vec3 p = position;
+          float wave = sin((p.x * 5.0) + time * 2.0 + mouse.x * 2.0) * 0.055;
+          p.z += wave + mouse.y * 0.08 * (1.0 - abs(p.x) / 1.6);
+          gl_Position = projectionMatrix * modelViewMatrix * vec4(p, 1.0);
+        }
+      `,
+      fragmentShader: `
+        varying vec2 vUv;
+        uniform sampler2D map;
+        uniform vec2 texel;
+        void main() {
+          vec3 color = texture2D(map, vUv).rgb;
+          vec3 blur = (
+            texture2D(map, vUv + vec2(texel.x, 0.0)).rgb +
+            texture2D(map, vUv - vec2(texel.x, 0.0)).rgb +
+            texture2D(map, vUv + vec2(0.0, texel.y)).rgb +
+            texture2D(map, vUv - vec2(0.0, texel.y)).rgb
+          ) * 0.25;
+          color = color + (color - blur) * 0.72;
+          color = pow(max(color, 0.0), vec3(0.92));
+          gl_FragColor = vec4(color, 1.0);
+        }
+      `,
+    });
+
+    const mesh = new THREE.Mesh(geometry, material);
+    scene.add(mesh);
+
+    const stones = new THREE.Group();
+    const rockMat = new THREE.MeshStandardMaterial({
+      color: 0x77716a,
+      roughness: 0.86,
+      metalness: 0.04,
+    });
+    const rockGeo = new THREE.DodecahedronGeometry(0.09, 0);
+    const rockData = [];
+    for (let i = 0; i < 26; i++) {
+      const side = i % 2 === 0 ? -1 : 1;
+      const rock = new THREE.Mesh(rockGeo, rockMat);
+      const scale = 0.45 + Math.random() * 1.55;
+      rock.scale.setScalar(scale);
+      rock.position.set(side * (1.45 + Math.random() * 1.05), -0.95 + Math.random() * 1.95, -0.35 + Math.random() * 1.9);
+      rock.rotation.set(Math.random() * 4, Math.random() * 4, Math.random() * 4);
+      rockData.push({ rock, base: rock.position.clone(), speed: 0.55 + Math.random() * 1.1, amp: 0.08 + Math.random() * 0.16 });
+      stones.add(rock);
+    }
+    scene.add(stones);
+
+    const target = new THREE.Vector2();
+    addEventListener("pointermove", (e) => {
+      target.x = (e.clientX / innerWidth) * 2 - 1;
+      target.y = -((e.clientY / innerHeight) * 2 - 1);
+    });
+
+    addEventListener("resize", () => {
+      camera.aspect = innerWidth / innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(innerWidth, innerHeight);
+    });
+
+    function animate(t) {
+      const time = t * 0.001;
+      material.uniforms.time.value = time;
+      bgMaterial.uniforms.time.value = time;
+      material.uniforms.mouse.value.lerp(target, 0.08);
+      bgMaterial.uniforms.mouse.value.copy(material.uniforms.mouse.value);
+      mesh.rotation.y = material.uniforms.mouse.value.x * 0.25;
+      mesh.rotation.x = -material.uniforms.mouse.value.y * 0.18;
+      bgMesh.position.x = material.uniforms.mouse.value.x * -0.18;
+      bgMesh.position.y = material.uniforms.mouse.value.y * -0.08;
+      stones.rotation.y = material.uniforms.mouse.value.x * 0.28;
+      stones.rotation.x = -material.uniforms.mouse.value.y * 0.14;
+      for (const item of rockData) {
+        item.rock.position.y = item.base.y + Math.sin(time * item.speed + item.base.x) * item.amp;
+        item.rock.position.x = item.base.x + material.uniforms.mouse.value.x * (0.14 + item.base.z * 0.05);
+        item.rock.rotation.x += 0.008 * item.speed;
+        item.rock.rotation.y += 0.012 * item.speed;
+      }
+      renderer.render(scene, camera);
+      requestAnimationFrame(animate);
+    }
+    animate(0);
+  </script>
+</body>
+</html>
